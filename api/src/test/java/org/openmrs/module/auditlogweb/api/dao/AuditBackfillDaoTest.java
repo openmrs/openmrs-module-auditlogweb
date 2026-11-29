@@ -147,6 +147,31 @@ class AuditBackfillDaoTest {
 	}
 	
 	@Test
+	void shouldAcceptAnAuditColumnThatHoldsEveryValueOfTheRequiredType() {
+		assertTrue(dao.auditColumnHolds("VARCHAR(38)", "CHAR(38)"));
+		assertTrue(dao.auditColumnHolds("varchar(255)", "VARCHAR(50)"));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "TEXT"));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "VARCHAR(5000)"));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "MEDIUMTEXT"));
+		assertTrue(dao.auditColumnHolds("DATETIME", "DATE"));
+		assertTrue(dao.auditColumnHolds("DATETIME", "TIMESTAMP"));
+		assertTrue(dao.auditColumnHolds("BIGINT", "INT"));
+		assertTrue(dao.auditColumnHolds("DECIMAL(10, 2)", "decimal(10, 2)"));
+	}
+	
+	@Test
+	void shouldRejectAnAuditColumnNarrowerThanTheRequiredType() {
+		assertFalse(dao.auditColumnHolds("VARCHAR(250)", "VARCHAR(255)"));
+		assertFalse(dao.auditColumnHolds("VARCHAR(1024)", "TEXT"));
+		assertFalse(dao.auditColumnHolds("TEXT", "LONGTEXT"));
+		assertFalse(dao.auditColumnHolds("DATE", "DATETIME"));
+		assertFalse(dao.auditColumnHolds("TIMESTAMP", "DATE"));
+		assertFalse(dao.auditColumnHolds("INT", "BIGINT"));
+		assertFalse(dao.auditColumnHolds("VARCHAR(50)", "INT"));
+		assertFalse(dao.auditColumnHolds("DECIMAL(10, 2)", "DECIMAL(12, 2)"));
+	}
+	
+	@Test
 	void shouldBuildCreateRevisionTableSql() {
 		List<AuditBackfillDao.ColumnDefinition> columns = Arrays.asList(
 		    new AuditBackfillDao.ColumnDefinition("timestamp", "bigint", false),

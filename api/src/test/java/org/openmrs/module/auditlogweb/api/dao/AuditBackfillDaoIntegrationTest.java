@@ -194,6 +194,19 @@ class AuditBackfillDaoIntegrationTest {
 			assertEquals(0, mismatchSync.getColumnsAdded());
 			assertTrue(mismatchSync.getFailedTables().contains("test_book_AUD"),
 			    "expected the widened column to mark test_book_AUD as failed, got: " + mismatchSync.getFailedTables());
+			
+			// an audit column as wide as the mapping holds every value Hibernate can save, however wide the base
+			try (Session session = sessionFactory.openSession()) {
+				session.doWork(connection -> {
+					try (java.sql.Statement statement = connection.createStatement()) {
+						statement.execute("alter table test_book alter column title varchar(1000)");
+						statement.execute("alter table test_book_AUD alter column title varchar(255)");
+					}
+				});
+			}
+			AuditBackfillDao.ColumnSyncResult mappedSync = dao.addMissingAuditColumns();
+			assertTrue(mappedSync.getFailedTables().isEmpty(),
+			    "expected an audit column as wide as the mapping to pass, got: " + mappedSync.getFailedTables());
 		}
 	}
 	
