@@ -258,6 +258,25 @@ class AuditBackfillDaoIntegrationTest {
 			assertEquals(1, failedWidenSync.getColumnsAdded());
 			assertTrue(auditTableHasColumn("test_book_AUD", "isbn"), "expected the later column on the audit table");
 			assertEquals("VARCHAR(2000)", columnType("test_book_AUD", "title"));
+			
+			// the MySQL widen restates each audit column's own nullability
+			executeSql("alter table test_book_AUD alter column title set not null",
+			    "alter table test_book alter column isbn varchar(40)", "set mode MySQL");
+			AuditBackfillDao mysqlDao = new AuditBackfillDao(sessionFactory) {
+				
+				@Override
+				String buildWidenColumnSql(TableMapping mapping, ColumnDefinition auditColumn, String typeDdl, String quote,
+				        DatabaseKind database) {
+					return super.buildWidenColumnSql(mapping, auditColumn, typeDdl, quote, DatabaseKind.MYSQL);
+				}
+			};
+			AuditBackfillDao.ColumnSyncResult mysqlSync = mysqlDao.addMissingAuditColumns();
+			executeSql("set mode Regular");
+			assertTrue(mysqlSync.getFailedTables().isEmpty(),
+			    "expected the MySQL widens to pass, got: " + mysqlSync.getFailedTables());
+			assertEquals("VARCHAR(3000)", columnType("test_book_AUD", "title"));
+			assertEquals(java.sql.DatabaseMetaData.columnNoNulls, columnNullability("test_book_AUD", "title"));
+			assertEquals(java.sql.DatabaseMetaData.columnNullable, columnNullability("test_book_AUD", "isbn"));
 		}
 	}
 	
@@ -281,6 +300,18 @@ class AuditBackfillDaoIntegrationTest {
 					assertTrue(rs.next(), "expected column " + columnName + " on " + tableName);
 					String type = rs.getString("TYPE_NAME");
 					return "VARCHAR".equals(type) ? type + "(" + rs.getInt("COLUMN_SIZE") + ")" : type;
+				}
+			});
+		}
+	}
+	
+	private static int columnNullability(String tableName, String columnName) {
+		try (Session session = sessionFactory.openSession()) {
+			return session.doReturningWork(connection -> {
+				try (java.sql.ResultSet rs = connection.getMetaData().getColumns(connection.getCatalog(), null, tableName,
+				    columnName)) {
+					assertTrue(rs.next(), "expected column " + columnName + " on " + tableName);
+					return rs.getInt("NULLABLE");
 				}
 			});
 		}

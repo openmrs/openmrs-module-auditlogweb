@@ -376,6 +376,7 @@ public class AuditBackfillDao {
 				String catalog = connection.getCatalog();
 				String quote = identifierQuote(metaData);
 				DatabaseKind database = DatabaseKind.of(metaData.getDatabaseProductName());
+				connection.setAutoCommit(true);
 				Set<String> existingTables = readExistingTableNames(metaData, catalog);
 				
 				int added = 0;
@@ -1008,8 +1009,9 @@ public class AuditBackfillDao {
 	}
 	
 	/**
-	 * Whether a column of the audit type can store every value a column of the required type can. Types
-	 * this cannot compare, such as DECIMAL or BLOB, hold only when they are the same type.
+	 * Whether a column of the audit type can store every value a column of the required type can,
+	 * except that PostgreSQL's timestamp counts as holding a date though it ends at the year 294276.
+	 * Types this cannot compare, such as DECIMAL or BLOB, hold only when they are the same type.
 	 *
 	 * @param auditType the audit column's type DDL
 	 * @param requiredType the type DDL whose values it must hold
@@ -1031,7 +1033,8 @@ public class AuditBackfillDao {
 		if (auditRank >= 0 && requiredRank >= 0) {
 			return auditRank >= requiredRank;
 		}
-		return "datetime".equals(audit) && ("date".equals(required) || "timestamp".equals(required));
+		boolean holdsDates = "datetime".equals(audit) || ("timestamp".equals(audit) && database == DatabaseKind.POSTGRESQL);
+		return holdsDates && ("date".equals(required) || "timestamp".equals(required));
 	}
 	
 	/**

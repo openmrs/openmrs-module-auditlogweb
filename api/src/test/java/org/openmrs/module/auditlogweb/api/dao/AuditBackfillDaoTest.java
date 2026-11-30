@@ -193,6 +193,8 @@ class AuditBackfillDaoTest {
 		assertFalse(dao.auditColumnHolds("bpchar(38)", "bpchar(50)", POSTGRESQL));
 		assertTrue(dao.auditColumnHolds("varchar(38)", "bpchar(38)", POSTGRESQL));
 		assertEquals("bpchar(38)", dao.columnTypeDdl("bpchar", 38, 0));
+		assertTrue(dao.auditColumnHolds("timestamp", "date", POSTGRESQL));
+		assertFalse(dao.auditColumnHolds("timestamp", "date", MYSQL));
 	}
 	
 	@Test
