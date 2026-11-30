@@ -12,6 +12,8 @@ package org.openmrs.module.auditlogweb.api.dao;
 import org.hibernate.envers.AuditTable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.ColumnDefinition;
+import org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.DatabaseKind;
 import org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.TableMapping;
 
 import java.util.Arrays;
@@ -27,6 +29,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.DatabaseKind.H2;
+import static org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.DatabaseKind.MYSQL;
+import static org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.DatabaseKind.OTHER;
+import static org.openmrs.module.auditlogweb.api.dao.AuditBackfillDao.DatabaseKind.POSTGRESQL;
 
 class AuditBackfillDaoTest {
 	
@@ -148,34 +154,78 @@ class AuditBackfillDaoTest {
 	
 	@Test
 	void shouldAcceptAnAuditColumnThatHoldsEveryValueOfTheRequiredType() {
-		assertTrue(dao.auditColumnHolds("VARCHAR(38)", "CHAR(38)"));
-		assertTrue(dao.auditColumnHolds("varchar(255)", "VARCHAR(50)"));
-		assertTrue(dao.auditColumnHolds("LONGTEXT", "TEXT"));
-		assertTrue(dao.auditColumnHolds("LONGTEXT", "VARCHAR(5000)"));
-		assertTrue(dao.auditColumnHolds("LONGTEXT", "MEDIUMTEXT"));
-		assertTrue(dao.auditColumnHolds("MEDIUMTEXT", "TEXT"));
-		assertTrue(dao.auditColumnHolds("VARCHAR(65535)", "TEXT"));
-		assertTrue(dao.auditColumnHolds("VARCHAR(255)", "TINYTEXT"));
-		assertTrue(dao.auditColumnHolds("TEXT", "VARCHAR(16383)"));
-		assertTrue(dao.auditColumnHolds("DATETIME", "DATE"));
-		assertTrue(dao.auditColumnHolds("DATETIME", "TIMESTAMP"));
-		assertTrue(dao.auditColumnHolds("BIGINT", "INT"));
-		assertTrue(dao.auditColumnHolds("DECIMAL(10, 2)", "decimal(10, 2)"));
+		assertTrue(dao.auditColumnHolds("VARCHAR(38)", "CHAR(38)", MYSQL));
+		assertTrue(dao.auditColumnHolds("varchar(255)", "VARCHAR(50)", MYSQL));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "TEXT", MYSQL));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "VARCHAR(5000)", MYSQL));
+		assertTrue(dao.auditColumnHolds("LONGTEXT", "MEDIUMTEXT", MYSQL));
+		assertTrue(dao.auditColumnHolds("MEDIUMTEXT", "TEXT", MYSQL));
+		assertTrue(dao.auditColumnHolds("VARCHAR(65535)", "TEXT", MYSQL));
+		assertTrue(dao.auditColumnHolds("VARCHAR(255)", "TINYTEXT", MYSQL));
+		assertTrue(dao.auditColumnHolds("TEXT", "VARCHAR(16383)", MYSQL));
+		assertTrue(dao.auditColumnHolds("DATETIME", "DATE", MYSQL));
+		assertTrue(dao.auditColumnHolds("DATETIME", "TIMESTAMP", MYSQL));
+		assertTrue(dao.auditColumnHolds("BIGINT", "INT", MYSQL));
+		assertTrue(dao.auditColumnHolds("DECIMAL(10, 2)", "decimal(10, 2)", MYSQL));
 	}
 	
 	@Test
 	void shouldRejectAnAuditColumnNarrowerThanTheRequiredType() {
-		assertFalse(dao.auditColumnHolds("VARCHAR(250)", "VARCHAR(255)"));
-		assertFalse(dao.auditColumnHolds("VARCHAR(1024)", "TEXT"));
-		assertFalse(dao.auditColumnHolds("VARCHAR(16383)", "TEXT"));
-		assertFalse(dao.auditColumnHolds("VARCHAR(254)", "TINYTEXT"));
-		assertFalse(dao.auditColumnHolds("TEXT", "VARCHAR(16384)"));
-		assertFalse(dao.auditColumnHolds("TEXT", "LONGTEXT"));
-		assertFalse(dao.auditColumnHolds("DATE", "DATETIME"));
-		assertFalse(dao.auditColumnHolds("TIMESTAMP", "DATE"));
-		assertFalse(dao.auditColumnHolds("INT", "BIGINT"));
-		assertFalse(dao.auditColumnHolds("VARCHAR(50)", "INT"));
-		assertFalse(dao.auditColumnHolds("DECIMAL(10, 2)", "DECIMAL(12, 2)"));
+		assertFalse(dao.auditColumnHolds("VARCHAR(250)", "VARCHAR(255)", MYSQL));
+		assertFalse(dao.auditColumnHolds("VARCHAR(1024)", "TEXT", MYSQL));
+		assertFalse(dao.auditColumnHolds("VARCHAR(16383)", "TEXT", MYSQL));
+		assertFalse(dao.auditColumnHolds("VARCHAR(254)", "TINYTEXT", MYSQL));
+		assertFalse(dao.auditColumnHolds("TEXT", "VARCHAR(16384)", MYSQL));
+		assertFalse(dao.auditColumnHolds("TEXT", "LONGTEXT", MYSQL));
+		assertFalse(dao.auditColumnHolds("DATE", "DATETIME", MYSQL));
+		assertFalse(dao.auditColumnHolds("TIMESTAMP", "DATE", MYSQL));
+		assertFalse(dao.auditColumnHolds("INT", "BIGINT", MYSQL));
+		assertFalse(dao.auditColumnHolds("VARCHAR(50)", "INT", MYSQL));
+		assertFalse(dao.auditColumnHolds("DECIMAL(10, 2)", "DECIMAL(12, 2)", MYSQL));
+	}
+	
+	@Test
+	void shouldCompareTypesUnderTheirPostgresNames() {
+		assertTrue(dao.auditColumnHolds("int8", "int4", POSTGRESQL));
+		assertTrue(dao.auditColumnHolds("int4", "serial", POSTGRESQL));
+		assertFalse(dao.auditColumnHolds("int4", "int8", POSTGRESQL));
+		assertFalse(dao.auditColumnHolds("varchar(20000)", "text", POSTGRESQL));
+		assertFalse(dao.auditColumnHolds("bpchar(38)", "bpchar(50)", POSTGRESQL));
+		assertTrue(dao.auditColumnHolds("varchar(38)", "bpchar(38)", POSTGRESQL));
+		assertEquals("bpchar(38)", dao.columnTypeDdl("bpchar", 38, 0));
+	}
+	
+	@Test
+	void shouldBoundMysqlTextButNotPostgresText() {
+		assertFalse(dao.auditColumnHolds("TEXT", "VARCHAR(20000)", MYSQL));
+		assertTrue(dao.auditColumnHolds("text", "varchar(20000)", POSTGRESQL));
+	}
+	
+	@Test
+	void shouldBuildWidenColumnSqlForEachKnownDatabase() {
+		TableMapping mapping = new TableMapping("form", "form_AUD");
+		ColumnDefinition nullable = new ColumnDefinition("description", "VARCHAR(1024)", true);
+		ColumnDefinition notNull = new ColumnDefinition("privilege", "VARCHAR(250)", false);
+		
+		assertEquals("ALTER TABLE `form_AUD` MODIFY `description` TEXT",
+		    dao.buildWidenColumnSql(mapping, nullable, "TEXT", "`", MYSQL));
+		assertEquals("ALTER TABLE `form_AUD` MODIFY `privilege` VARCHAR(255) NOT NULL",
+		    dao.buildWidenColumnSql(mapping, notNull, "VARCHAR(255)", "`", MYSQL));
+		assertEquals("ALTER TABLE \"form_AUD\" ALTER COLUMN \"description\" SET DATA TYPE text",
+		    dao.buildWidenColumnSql(mapping, nullable, "text", "\"", POSTGRESQL));
+		assertEquals("ALTER TABLE \"form_AUD\" ALTER COLUMN \"privilege\" SET DATA TYPE VARCHAR(255)",
+		    dao.buildWidenColumnSql(mapping, notNull, "VARCHAR(255)", "\"", H2));
+		assertNull(dao.buildWidenColumnSql(mapping, nullable, "TEXT", "\"", OTHER));
+	}
+	
+	@Test
+	void shouldReadTheDatabaseKindFromTheJdbcProductName() {
+		assertEquals(MYSQL, DatabaseKind.of("MySQL"));
+		assertEquals(MYSQL, DatabaseKind.of("MariaDB"));
+		assertEquals(POSTGRESQL, DatabaseKind.of("PostgreSQL"));
+		assertEquals(H2, DatabaseKind.of("H2"));
+		assertEquals(OTHER, DatabaseKind.of("Microsoft SQL Server"));
+		assertEquals(OTHER, DatabaseKind.of(null));
 	}
 	
 	@Test

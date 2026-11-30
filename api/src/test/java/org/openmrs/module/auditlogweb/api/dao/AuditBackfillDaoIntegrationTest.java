@@ -182,44 +182,42 @@ class AuditBackfillDaoIntegrationTest {
 			assertEquals(0, secondSync.getColumnsAdded());
 			assertTrue(secondSync.getFailedTables().isEmpty());
 			
-			// a base column widened after the clone must be reported as a failed table, not skipped
-			try (Session session = sessionFactory.openSession()) {
-				session.doWork(connection -> {
-					try (java.sql.Statement statement = connection.createStatement()) {
-						statement.execute("alter table test_book alter column title varchar(200)");
-					}
-				});
-			}
+			// an audit column the base type cannot hold is reported and left as it is
+			executeSql("alter table test_book_AUD alter column subtitle integer");
 			AuditBackfillDao.ColumnSyncResult mismatchSync = dao.addMissingAuditColumns();
 			assertEquals(0, mismatchSync.getColumnsAdded());
 			assertTrue(mismatchSync.getFailedTables().contains("test_book_AUD"),
-			    "expected the widened column to mark test_book_AUD as failed, got: " + mismatchSync.getFailedTables());
+			    "expected the retyped column to mark test_book_AUD as failed, got: " + mismatchSync.getFailedTables());
+			assertEquals("INTEGER", columnType("test_book_AUD", "subtitle"));
+			executeSql("alter table test_book_AUD alter column subtitle varchar(50)");
 			
-			// an audit column as wide as the mapping but narrower than the base column is still reported
-			try (Session session = sessionFactory.openSession()) {
-				session.doWork(connection -> {
-					try (java.sql.Statement statement = connection.createStatement()) {
-						statement.execute("alter table test_book alter column title varchar(1000)");
-						statement.execute("alter table test_book_AUD alter column title varchar(255)");
-					}
-				});
+			// a widen that fails, here on the lock an open transaction holds, leaves the table reported
+			executeSql("alter table test_book alter column title varchar(200)");
+			try (Session lockingSession = sessionFactory.openSession()) {
+				Transaction lockingTx = lockingSession.beginTransaction();
+				lockingSession.createNativeQuery("update test_book_AUD set subtitle = subtitle").executeUpdate();
+				AuditBackfillDao.ColumnSyncResult lockedSync = dao.addMissingAuditColumns();
+				assertTrue(lockedSync.getFailedTables().contains("test_book_AUD"),
+				    "expected the failed widen to mark test_book_AUD as failed, got: " + lockedSync.getFailedTables());
+				lockingTx.rollback();
 			}
+			assertEquals("VARCHAR(100)", columnType("test_book_AUD", "title"));
+			
+			// a base column widened after the clone widens its audit column
+			AuditBackfillDao.ColumnSyncResult widenedSync = dao.addMissingAuditColumns();
+			assertTrue(widenedSync.getFailedTables().isEmpty(),
+			    "expected the audit column to be widened, got: " + widenedSync.getFailedTables());
+			assertEquals("VARCHAR(200)", columnType("test_book_AUD", "title"));
+			
+			// an audit column as wide as the mapping but narrower than the base column is widened too
+			executeSql("alter table test_book alter column title varchar(1000)",
+			    "alter table test_book_AUD alter column title varchar(255)");
 			AuditBackfillDao.ColumnSyncResult mappedSync = dao.addMissingAuditColumns();
-			assertTrue(mappedSync.getFailedTables().contains("test_book_AUD"),
-			    "expected an audit column narrower than its base column to be reported, got: "
-			            + mappedSync.getFailedTables());
+			assertTrue(mappedSync.getFailedTables().isEmpty(),
+			    "expected the audit column to be widened, got: " + mappedSync.getFailedTables());
+			assertEquals("VARCHAR(1000)", columnType("test_book_AUD", "title"));
 			
-			// an audit column wider than its base column passes, and a value at the base width is audited
-			try (Session session = sessionFactory.openSession()) {
-				session.doWork(connection -> {
-					try (java.sql.Statement statement = connection.createStatement()) {
-						statement.execute("alter table test_book_AUD alter column title varchar(2000)");
-					}
-				});
-			}
-			AuditBackfillDao.ColumnSyncResult widerSync = dao.addMissingAuditColumns();
-			assertTrue(widerSync.getFailedTables().isEmpty(),
-			    "expected an audit column wider than its base column to pass, got: " + widerSync.getFailedTables());
+			// a value at the base width is audited and reads back through Envers
 			String longTitle = String.join("", Collections.nCopies(1000, "x"));
 			Integer longBookId;
 			try (Session session = sessionFactory.openSession()) {
@@ -235,6 +233,38 @@ class AuditBackfillDaoIntegrationTest {
 				List<Number> revisions = auditReader.getRevisions(Book.class, longBookId);
 				assertEquals(longTitle, auditReader.find(Book.class, longBookId, revisions.get(0)).title);
 			}
+			
+			// an audit column wider than its base column passes and is not narrowed
+			executeSql("alter table test_book_AUD alter column title varchar(2000)");
+			AuditBackfillDao.ColumnSyncResult widerSync = dao.addMissingAuditColumns();
+			assertTrue(widerSync.getFailedTables().isEmpty(),
+			    "expected an audit column wider than its base column to pass, got: " + widerSync.getFailedTables());
+			assertEquals("VARCHAR(2000)", columnType("test_book_AUD", "title"));
+		}
+	}
+	
+	private static void executeSql(String... statements) {
+		try (Session session = sessionFactory.openSession()) {
+			session.doWork(connection -> {
+				try (java.sql.Statement statement = connection.createStatement()) {
+					for (String sql : statements) {
+						statement.execute(sql);
+					}
+				}
+			});
+		}
+	}
+	
+	private static String columnType(String tableName, String columnName) {
+		try (Session session = sessionFactory.openSession()) {
+			return session.doReturningWork(connection -> {
+				try (java.sql.ResultSet rs = connection.getMetaData().getColumns(connection.getCatalog(), null, tableName,
+				    columnName)) {
+					assertTrue(rs.next(), "expected column " + columnName + " on " + tableName);
+					String type = rs.getString("TYPE_NAME");
+					return "VARCHAR".equals(type) ? type + "(" + rs.getInt("COLUMN_SIZE") + ")" : type;
+				}
+			});
 		}
 	}
 	
