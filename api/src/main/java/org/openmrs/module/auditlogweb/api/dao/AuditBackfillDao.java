@@ -12,7 +12,6 @@ package org.openmrs.module.auditlogweb.api.dao;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import org.apache.commons.lang3.StringUtils;
-import org.hibernate.HibernateException;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
@@ -345,15 +344,15 @@ public class AuditBackfillDao {
 	 * table's JDBC metadata — add-only, never drops or retypes. Heals audit tables that went stale
 	 * because a platform upgrade added columns to their base table; without this, Envers inserts naming
 	 * a new column fail against the old audit table. An audit column that cannot hold every value of
-	 * its base column, or of the type Hibernate maps for it, is reported as a failure rather than
-	 * altered, so the mismatch stays visible at every startup until repaired. An audit column of a
-	 * different but wider type, such as VARCHAR(38) for CHAR(38) or LONGTEXT for TEXT, is not a
-	 * mismatch.
+	 * its base column is reported as a failure rather than altered, so the mismatch stays visible at
+	 * every startup until repaired. An audit column of a different but wider type, such as VARCHAR(38)
+	 * for CHAR(38) or LONGTEXT for TEXT, is not a mismatch. The Hibernate mapping is not a safe bound
+	 * here: Hibernate does not enforce mapped lengths and core validates only some fields against them,
+	 * so a column as wide as its mapping but narrower than its base column is still reported.
 	 *
 	 * @return the number of columns added and the audit tables whose sync failed
 	 */
 	public ColumnSyncResult addMissingAuditColumns() {
-		Map<String, Map<String, String>> mappedTypes = mappedColumnTypes();
 		try (Session session = sessionFactory.openSession()) {
 			return session.doReturningWork(connection -> {
 				DatabaseMetaData metaData = connection.getMetaData();
@@ -374,8 +373,6 @@ public class AuditBackfillDao {
 					}
 					try {
 						Map<String, String> auditColumnTypes = readColumnTypes(metaData, catalog, mapping.auditTable);
-						Map<String, String> mappedAuditTypes = mappedTypes
-						        .getOrDefault(mapping.auditTable.toLowerCase(Locale.ROOT), Collections.emptyMap());
 						List<String> mismatchedColumns = new ArrayList<>();
 						for (ColumnDefinition column : readColumnDefinitions(metaData, catalog, mapping.baseTable)) {
 							String auditType = auditColumnTypes.get(column.name.toLowerCase(Locale.ROOT));
@@ -385,8 +382,7 @@ public class AuditBackfillDao {
 								}
 								added++;
 								log.warn("Added column {} to audit table {}.", column.name, mapping.auditTable);
-							} else if (!auditColumnHolds(auditType, column.typeDdl) && !auditColumnHolds(auditType,
-							    mappedAuditTypes.get(column.name.toLowerCase(Locale.ROOT)))) {
+							} else if (!auditColumnHolds(auditType, column.typeDdl)) {
 								mismatchedColumns.add(column.name + " is " + auditType + ", base is " + column.typeDdl);
 							}
 						}
@@ -951,17 +947,14 @@ public class AuditBackfillDao {
 	 * this cannot compare, such as DECIMAL or BLOB, hold only when they are the same type.
 	 *
 	 * @param auditType the audit column's type DDL
-	 * @param requiredType the type DDL whose values it must hold; null holds nothing
+	 * @param requiredType the type DDL whose values it must hold
 	 */
 	boolean auditColumnHolds(String auditType, String requiredType) {
-		if (requiredType == null) {
-			return false;
-		}
 		if (auditType.equalsIgnoreCase(requiredType)) {
 			return true;
 		}
-		long auditChars = characterCapacity(auditType);
-		long requiredChars = characterCapacity(requiredType);
+		long auditChars = characterCapacity(auditType, false);
+		long requiredChars = characterCapacity(requiredType, true);
 		if (auditChars > 0 && requiredChars > 0) {
 			return auditChars >= requiredChars;
 		}
@@ -976,10 +969,14 @@ public class AuditBackfillDao {
 	}
 	
 	/**
-	 * The characters a character type is sure to hold, or 0 for any other type. The TEXT types are
-	 * sized in bytes, so they count four bytes a character.
+	 * The characters a character type holds, or 0 for any other type. The TEXT types are sized in
+	 * bytes, so their count depends on the characters stored: one byte each at most, four at least.
+	 *
+	 * @param typeDdl the column's type DDL
+	 * @param most true for the most characters a value can have, false for the most it is sure to hold
 	 */
-	private long characterCapacity(String typeDdl) {
+	private long characterCapacity(String typeDdl, boolean most) {
+		long bytesPerChar = most ? 1 : 4;
 		String name = typeName(typeDdl);
 		if ("char".equals(name) || "varchar".equals(name)) {
 			int open = typeDdl.indexOf('(');
@@ -987,16 +984,16 @@ public class AuditBackfillDao {
 			return open < 0 || close < open ? 0 : Long.parseLong(typeDdl.substring(open + 1, close).trim());
 		}
 		if ("tinytext".equals(name)) {
-			return 255 / 4;
+			return 255 / bytesPerChar;
 		}
 		if ("text".equals(name)) {
-			return 65535 / 4;
+			return 65535 / bytesPerChar;
 		}
 		if ("mediumtext".equals(name)) {
-			return 16777215 / 4;
+			return 16777215 / bytesPerChar;
 		}
 		if ("longtext".equals(name)) {
-			return 4294967295L / 4;
+			return 4294967295L / bytesPerChar;
 		}
 		return 0;
 	}
@@ -1006,35 +1003,6 @@ public class AuditBackfillDao {
 		int open = typeDdl.indexOf('(');
 		String name = (open < 0 ? typeDdl : typeDdl.substring(0, open)).trim().toLowerCase(Locale.ROOT);
 		return "integer".equals(name) ? "int" : name;
-	}
-	
-	/**
-	 * The SQL type Hibernate maps for every column, as lowercased table name to lowercased column name
-	 * to type DDL; empty when the boot metadata is unavailable. Core validates field lengths against
-	 * this mapping, so no saved value is longer than it allows.
-	 */
-	private Map<String, Map<String, String>> mappedColumnTypes() {
-		Map<String, Map<String, String>> types = new HashMap<>();
-		Metadata metadata = bootMetadata();
-		if (metadata == null) {
-			return types;
-		}
-		Dialect dialect = sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
-		for (Table table : metadata.collectTableMappings()) {
-			Map<String, String> columns = new HashMap<>();
-			Iterator<Column> iterator = table.getColumnIterator();
-			while (iterator.hasNext()) {
-				Column column = iterator.next();
-				try {
-					columns.put(column.getName().toLowerCase(Locale.ROOT), column.getSqlType(dialect, metadata));
-				}
-				catch (HibernateException e) {
-					log.debug("No mapped SQL type for {}.{}", table.getName(), column.getName(), e);
-				}
-			}
-			types.put(unqualifiedTableName(table.getName()).toLowerCase(Locale.ROOT), columns);
-		}
-		return types;
 	}
 	
 	private List<String> getColumnNames(DatabaseMetaData md, String catalog, String table) throws SQLException {

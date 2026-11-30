@@ -195,7 +195,7 @@ class AuditBackfillDaoIntegrationTest {
 			assertTrue(mismatchSync.getFailedTables().contains("test_book_AUD"),
 			    "expected the widened column to mark test_book_AUD as failed, got: " + mismatchSync.getFailedTables());
 			
-			// an audit column as wide as the mapping holds every value Hibernate can save, however wide the base
+			// an audit column as wide as the mapping but narrower than the base column is still reported
 			try (Session session = sessionFactory.openSession()) {
 				session.doWork(connection -> {
 					try (java.sql.Statement statement = connection.createStatement()) {
@@ -205,8 +205,36 @@ class AuditBackfillDaoIntegrationTest {
 				});
 			}
 			AuditBackfillDao.ColumnSyncResult mappedSync = dao.addMissingAuditColumns();
-			assertTrue(mappedSync.getFailedTables().isEmpty(),
-			    "expected an audit column as wide as the mapping to pass, got: " + mappedSync.getFailedTables());
+			assertTrue(mappedSync.getFailedTables().contains("test_book_AUD"),
+			    "expected an audit column narrower than its base column to be reported, got: "
+			            + mappedSync.getFailedTables());
+			
+			// an audit column wider than its base column passes, and a value at the base width is audited
+			try (Session session = sessionFactory.openSession()) {
+				session.doWork(connection -> {
+					try (java.sql.Statement statement = connection.createStatement()) {
+						statement.execute("alter table test_book_AUD alter column title varchar(2000)");
+					}
+				});
+			}
+			AuditBackfillDao.ColumnSyncResult widerSync = dao.addMissingAuditColumns();
+			assertTrue(widerSync.getFailedTables().isEmpty(),
+			    "expected an audit column wider than its base column to pass, got: " + widerSync.getFailedTables());
+			String longTitle = String.join("", Collections.nCopies(1000, "x"));
+			Integer longBookId;
+			try (Session session = sessionFactory.openSession()) {
+				Transaction tx = session.beginTransaction();
+				Book book = new Book();
+				book.title = longTitle;
+				session.save(book);
+				tx.commit();
+				longBookId = book.id;
+			}
+			try (Session session = sessionFactory.openSession()) {
+				AuditReader auditReader = AuditReaderFactory.get(session);
+				List<Number> revisions = auditReader.getRevisions(Book.class, longBookId);
+				assertEquals(longTitle, auditReader.find(Book.class, longBookId, revisions.get(0)).title);
+			}
 		}
 	}
 	

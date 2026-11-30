@@ -153,6 +153,10 @@ class AuditBackfillDaoTest {
 		assertTrue(dao.auditColumnHolds("LONGTEXT", "TEXT"));
 		assertTrue(dao.auditColumnHolds("LONGTEXT", "VARCHAR(5000)"));
 		assertTrue(dao.auditColumnHolds("LONGTEXT", "MEDIUMTEXT"));
+		assertTrue(dao.auditColumnHolds("MEDIUMTEXT", "TEXT"));
+		assertTrue(dao.auditColumnHolds("VARCHAR(65535)", "TEXT"));
+		assertTrue(dao.auditColumnHolds("VARCHAR(255)", "TINYTEXT"));
+		assertTrue(dao.auditColumnHolds("TEXT", "VARCHAR(16383)"));
 		assertTrue(dao.auditColumnHolds("DATETIME", "DATE"));
 		assertTrue(dao.auditColumnHolds("DATETIME", "TIMESTAMP"));
 		assertTrue(dao.auditColumnHolds("BIGINT", "INT"));
@@ -163,6 +167,9 @@ class AuditBackfillDaoTest {
 	void shouldRejectAnAuditColumnNarrowerThanTheRequiredType() {
 		assertFalse(dao.auditColumnHolds("VARCHAR(250)", "VARCHAR(255)"));
 		assertFalse(dao.auditColumnHolds("VARCHAR(1024)", "TEXT"));
+		assertFalse(dao.auditColumnHolds("VARCHAR(16383)", "TEXT"));
+		assertFalse(dao.auditColumnHolds("VARCHAR(254)", "TINYTEXT"));
+		assertFalse(dao.auditColumnHolds("TEXT", "VARCHAR(16384)"));
 		assertFalse(dao.auditColumnHolds("TEXT", "LONGTEXT"));
 		assertFalse(dao.auditColumnHolds("DATE", "DATETIME"));
 		assertFalse(dao.auditColumnHolds("TIMESTAMP", "DATE"));
