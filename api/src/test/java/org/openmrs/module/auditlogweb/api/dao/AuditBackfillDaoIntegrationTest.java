@@ -240,6 +240,24 @@ class AuditBackfillDaoIntegrationTest {
 			assertTrue(widerSync.getFailedTables().isEmpty(),
 			    "expected an audit column wider than its base column to pass, got: " + widerSync.getFailedTables());
 			assertEquals("VARCHAR(2000)", columnType("test_book_AUD", "title"));
+			
+			// a widen that fails on its own column leaves the table reported and still adds a later column
+			executeSql("alter table test_book alter column title varchar(3000)",
+			    "alter table test_book add isbn varchar(20)");
+			AuditBackfillDao failingWidenDao = new AuditBackfillDao(sessionFactory) {
+				
+				@Override
+				String buildWidenColumnSql(TableMapping mapping, ColumnDefinition auditColumn, String typeDdl, String quote,
+				        DatabaseKind database) {
+					return super.buildWidenColumnSql(mapping, auditColumn, "no_such_type", quote, database);
+				}
+			};
+			AuditBackfillDao.ColumnSyncResult failedWidenSync = failingWidenDao.addMissingAuditColumns();
+			assertTrue(failedWidenSync.getFailedTables().contains("test_book_AUD"),
+			    "expected the failed widen to mark test_book_AUD as failed, got: " + failedWidenSync.getFailedTables());
+			assertEquals(1, failedWidenSync.getColumnsAdded());
+			assertTrue(auditTableHasColumn("test_book_AUD", "isbn"), "expected the later column on the audit table");
+			assertEquals("VARCHAR(2000)", columnType("test_book_AUD", "title"));
 		}
 	}
 	

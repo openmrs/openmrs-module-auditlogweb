@@ -364,7 +364,8 @@ public class AuditBackfillDao {
 	 * TEXT, is left as it is. A column that cannot hold its base column and is not widened, because the
 	 * base type does not hold every value of the audit type, the database is not MySQL, MariaDB,
 	 * PostgreSQL or H2, or the ALTER fails, is reported as a failure, so the mismatch stays visible at
-	 * every startup until repaired.
+	 * every startup until repaired. After a failed widen the sync moves on to the table's remaining
+	 * columns.
 	 *
 	 * @return the number of columns added and the audit tables whose sync failed
 	 */
@@ -410,6 +411,13 @@ public class AuditBackfillDao {
 								}
 								try (Statement statement = connection.createStatement()) {
 									statement.execute(widenSql);
+								}
+								catch (SQLException e) {
+									log.warn("Could not widen column {} of audit table {}", column.name, mapping.auditTable,
+									    e);
+									mismatchedColumns.add(column.name + " is " + auditColumn.typeDdl + ", base is "
+									        + column.typeDdl + " (widen failed)");
+									continue;
 								}
 								log.warn("Widened column {} of audit table {} from {} to {}.", column.name,
 								    mapping.auditTable, auditColumn.typeDdl, column.typeDdl);
