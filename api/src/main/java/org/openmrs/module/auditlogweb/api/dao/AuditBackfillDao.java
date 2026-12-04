@@ -80,6 +80,23 @@ public class AuditBackfillDao {
 	private static final Set<String> ENVERS_TECHNICAL_COLUMNS = new HashSet<>(
 	        Arrays.asList("REV", "REVTYPE", "REVEND", "REVEND_TSTMP"));
 	
+	/** The integer types from narrowest to widest. */
+	private static final List<String> INTEGER_TYPES = Arrays.asList("tinyint", "smallint", "mediumint", "int", "bigint");
+	
+	/** Other names, mostly PostgreSQL's, for the types the column comparison knows. */
+	private static final Map<String, String> TYPE_ALIASES = new HashMap<>();
+	
+	static {
+		TYPE_ALIASES.put("integer", "int");
+		TYPE_ALIASES.put("int2", "smallint");
+		TYPE_ALIASES.put("int4", "int");
+		TYPE_ALIASES.put("int8", "bigint");
+		TYPE_ALIASES.put("smallserial", "smallint");
+		TYPE_ALIASES.put("serial", "int");
+		TYPE_ALIASES.put("bigserial", "bigint");
+		TYPE_ALIASES.put("bpchar", "char");
+	}
+	
 	private final SessionFactory sessionFactory;
 	
 	/**
@@ -338,11 +355,17 @@ public class AuditBackfillDao {
 	
 	/**
 	 * Adds to every existing audit table the base-table columns it lacks, cloned nullable from the base
-	 * table's JDBC metadata — add-only, never drops or retypes. Heals audit tables that went stale
-	 * because a platform upgrade added columns to their base table; without this, Envers inserts naming
-	 * a new column fail against the old audit table. A column whose type diverges from the base column
-	 * (e.g. the base was widened by a platform upgrade) is reported as a failure rather than altered,
-	 * so the mismatch stays visible at every startup until repaired.
+	 * table's JDBC metadata, and widens to the base column's type an audit column that cannot hold
+	 * every value of its base column, when the base type holds every value of the audit type. Heals
+	 * audit tables that went stale because a platform upgrade added or widened columns of their base
+	 * table, and audit tables built from entity mappings narrower than the base columns; without this,
+	 * Envers inserts naming a new column fail, and values wider than the audit column fail or truncate.
+	 * An audit column of a different but wider type, such as VARCHAR(38) for CHAR(38) or LONGTEXT for
+	 * TEXT, is left as it is. A column that cannot hold its base column and is not widened, because the
+	 * base type does not hold every value of the audit type, the database is not MySQL, MariaDB,
+	 * PostgreSQL or H2, or the ALTER fails, is reported as a failure, so the mismatch stays visible at
+	 * every startup until repaired. After a failed widen the sync moves on to the table's remaining
+	 * columns.
 	 *
 	 * @return the number of columns added and the audit tables whose sync failed
 	 */
@@ -352,6 +375,8 @@ public class AuditBackfillDao {
 				DatabaseMetaData metaData = connection.getMetaData();
 				String catalog = connection.getCatalog();
 				String quote = identifierQuote(metaData);
+				DatabaseKind database = DatabaseKind.of(metaData.getDatabaseProductName());
+				connection.setAutoCommit(true);
 				Set<String> existingTables = readExistingTableNames(metaData, catalog);
 				
 				int added = 0;
@@ -366,18 +391,37 @@ public class AuditBackfillDao {
 						continue;
 					}
 					try {
-						Map<String, String> auditColumnTypes = readColumnTypes(metaData, catalog, mapping.auditTable);
+						Map<String, ColumnDefinition> auditColumns = readAuditColumns(metaData, catalog, mapping.auditTable);
 						List<String> mismatchedColumns = new ArrayList<>();
 						for (ColumnDefinition column : readColumnDefinitions(metaData, catalog, mapping.baseTable)) {
-							String auditType = auditColumnTypes.get(column.name.toLowerCase(Locale.ROOT));
-							if (auditType == null) {
+							ColumnDefinition auditColumn = auditColumns.get(column.name.toLowerCase(Locale.ROOT));
+							if (auditColumn == null) {
 								try (Statement statement = connection.createStatement()) {
 									statement.execute(buildAddColumnSql(mapping, column, quote));
 								}
 								added++;
 								log.warn("Added column {} to audit table {}.", column.name, mapping.auditTable);
-							} else if (!auditType.equalsIgnoreCase(column.typeDdl)) {
-								mismatchedColumns.add(column.name + " is " + auditType + ", base is " + column.typeDdl);
+							} else if (!auditColumnHolds(auditColumn.typeDdl, column.typeDdl, database)) {
+								String widenSql = auditColumnHolds(column.typeDdl, auditColumn.typeDdl, database)
+								        ? buildWidenColumnSql(mapping, auditColumn, column.typeDdl, quote, database)
+								        : null;
+								if (widenSql == null) {
+									mismatchedColumns
+									        .add(column.name + " is " + auditColumn.typeDdl + ", base is " + column.typeDdl);
+									continue;
+								}
+								try (Statement statement = connection.createStatement()) {
+									statement.execute(widenSql);
+								}
+								catch (SQLException e) {
+									log.warn("Could not widen column {} of audit table {}", column.name, mapping.auditTable,
+									    e);
+									mismatchedColumns.add(column.name + " is " + auditColumn.typeDdl + ", base is "
+									        + column.typeDdl + " (widen failed)");
+									continue;
+								}
+								log.warn("Widened column {} of audit table {} from {} to {}.", column.name,
+								    mapping.auditTable, auditColumn.typeDdl, column.typeDdl);
 							}
 						}
 						if (!mismatchedColumns.isEmpty()) {
@@ -423,13 +467,40 @@ public class AuditBackfillDao {
 		return false;
 	}
 	
-	/** The table's columns as lowercased name to complete type DDL. */
-	private Map<String, String> readColumnTypes(DatabaseMetaData md, String catalog, String table) throws SQLException {
-		Map<String, String> types = new HashMap<>();
-		for (ColumnDefinition column : readColumnDefinitions(md, catalog, table)) {
-			types.put(column.name.toLowerCase(Locale.ROOT), column.typeDdl);
+	/** The audit table's columns by lowercased name, with their actual nullability. */
+	private Map<String, ColumnDefinition> readAuditColumns(DatabaseMetaData md, String catalog, String table)
+	        throws SQLException {
+		Map<String, ColumnDefinition> columns = new HashMap<>();
+		try (ResultSet rs = md.getColumns(catalog, null, escapeMetadataPattern(md, table), "%")) {
+			while (rs.next()) {
+				String name = rs.getString("COLUMN_NAME");
+				String typeDdl = columnTypeDdl(rs.getString("TYPE_NAME"), rs.getInt("COLUMN_SIZE"),
+				    rs.getInt("DECIMAL_DIGITS"));
+				boolean nullable = rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls;
+				columns.put(name.toLowerCase(Locale.ROOT), new ColumnDefinition(name, typeDdl, nullable));
+			}
 		}
-		return types;
+		return columns;
+	}
+	
+	/**
+	 * ALTER statement changing an audit column to the given type with its nullability kept, or null on
+	 * a database whose syntax this does not know. MySQL's MODIFY restates the whole column, so it
+	 * carries NOT NULL where the column has it.
+	 */
+	String buildWidenColumnSql(TableMapping mapping, ColumnDefinition auditColumn, String typeDdl, String quote,
+	        DatabaseKind database) {
+		String alterTable = "ALTER TABLE " + quoteIdentifier(mapping.auditTable, quote);
+		String column = quoteIdentifier(auditColumn.name, quote);
+		switch (database) {
+			case MYSQL:
+				return alterTable + " MODIFY " + column + " " + typeDdl + (auditColumn.nullable ? "" : " NOT NULL");
+			case POSTGRESQL:
+			case H2:
+				return alterTable + " ALTER COLUMN " + column + " SET DATA TYPE " + typeDdl;
+			default:
+				return null;
+		}
 	}
 	
 	/** ALTER statement adding one base-table column to its audit table, nullable. */
@@ -927,13 +998,82 @@ public class AuditBackfillDao {
 	 */
 	String columnTypeDdl(String typeName, int size, int digits) {
 		String upper = typeName == null ? "" : typeName.toUpperCase(Locale.ROOT);
-		if ("VARCHAR".equals(upper) || "CHAR".equals(upper) || "VARBINARY".equals(upper) || "BINARY".equals(upper)) {
+		if ("VARCHAR".equals(upper) || "CHAR".equals(upper) || "BPCHAR".equals(upper) || "VARBINARY".equals(upper)
+		        || "BINARY".equals(upper)) {
 			return typeName + "(" + size + ")";
 		}
 		if ("DECIMAL".equals(upper) || "NUMERIC".equals(upper)) {
 			return typeName + "(" + size + ", " + digits + ")";
 		}
 		return typeName;
+	}
+	
+	/**
+	 * Whether a column of the audit type can store every value a column of the required type can,
+	 * except that PostgreSQL's timestamp counts as holding a date though it ends at the year 294276.
+	 * Types this cannot compare, such as DECIMAL or BLOB, hold only when they are the same type.
+	 *
+	 * @param auditType the audit column's type DDL
+	 * @param requiredType the type DDL whose values it must hold
+	 * @param database the database both types belong to, which decides how much a TEXT column holds
+	 */
+	boolean auditColumnHolds(String auditType, String requiredType, DatabaseKind database) {
+		if (auditType.equalsIgnoreCase(requiredType)) {
+			return true;
+		}
+		long auditChars = characterCapacity(auditType, false, database);
+		long requiredChars = characterCapacity(requiredType, true, database);
+		if (auditChars > 0 && requiredChars > 0) {
+			return auditChars >= requiredChars;
+		}
+		String audit = typeName(auditType);
+		String required = typeName(requiredType);
+		int auditRank = INTEGER_TYPES.indexOf(audit);
+		int requiredRank = INTEGER_TYPES.indexOf(required);
+		if (auditRank >= 0 && requiredRank >= 0) {
+			return auditRank >= requiredRank;
+		}
+		boolean holdsDates = "datetime".equals(audit) || ("timestamp".equals(audit) && database == DatabaseKind.POSTGRESQL);
+		return holdsDates && ("date".equals(required) || "timestamp".equals(required));
+	}
+	
+	/**
+	 * The characters a character type holds, or 0 for any other type. PostgreSQL's TEXT is unbounded.
+	 * MySQL's TEXT types are sized in bytes, so their count depends on the characters stored: one byte
+	 * each at most, four at least.
+	 *
+	 * @param typeDdl the column's type DDL
+	 * @param most true for the most characters a value can have, false for the most it is sure to hold
+	 * @param database the database the type belongs to
+	 */
+	private long characterCapacity(String typeDdl, boolean most, DatabaseKind database) {
+		long bytesPerChar = most ? 1 : 4;
+		String name = typeName(typeDdl);
+		if ("char".equals(name) || "varchar".equals(name)) {
+			int open = typeDdl.indexOf('(');
+			int close = typeDdl.indexOf(')');
+			return open < 0 || close < open ? 0 : Long.parseLong(typeDdl.substring(open + 1, close).trim());
+		}
+		if ("tinytext".equals(name)) {
+			return 255 / bytesPerChar;
+		}
+		if ("text".equals(name)) {
+			return database == DatabaseKind.POSTGRESQL ? Long.MAX_VALUE : 65535 / bytesPerChar;
+		}
+		if ("mediumtext".equals(name)) {
+			return 16777215 / bytesPerChar;
+		}
+		if ("longtext".equals(name)) {
+			return 4294967295L / bytesPerChar;
+		}
+		return 0;
+	}
+	
+	/** The lowercased type name without its size arguments, with aliases read as the MySQL name. */
+	private String typeName(String typeDdl) {
+		int open = typeDdl.indexOf('(');
+		String name = (open < 0 ? typeDdl : typeDdl.substring(0, open)).trim().toLowerCase(Locale.ROOT);
+		return TYPE_ALIASES.getOrDefault(name, name);
 	}
 	
 	private List<String> getColumnNames(DatabaseMetaData md, String catalog, String table) throws SQLException {
@@ -1057,6 +1197,27 @@ public class AuditBackfillDao {
 		private final int columnsAdded;
 		
 		private final List<String> failedTables;
+	}
+	
+	/** The databases whose column DDL differs in what the column sync relies on. */
+	enum DatabaseKind {
+		
+		MYSQL,
+		POSTGRESQL,
+		H2,
+		OTHER;
+		
+		/** The kind for a JDBC database product name; MariaDB counts as MySQL. */
+		static DatabaseKind of(String productName) {
+			String name = productName == null ? "" : productName.toLowerCase(Locale.ROOT);
+			if (name.contains("mysql") || name.contains("mariadb")) {
+				return MYSQL;
+			}
+			if (name.contains("postgresql")) {
+				return POSTGRESQL;
+			}
+			return "h2".equals(name) ? H2 : OTHER;
+		}
 	}
 	
 	/** One column of a CREATE TABLE statement: name, complete type DDL, and nullability. */
